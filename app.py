@@ -7,6 +7,9 @@ import pymysql
 import os
 from flask_cors import CORS
 
+import logging
+logging.basicConfig(level=logging.DEBUG)
+
 app = Flask(__name__)
 CORS(app)
 
@@ -45,25 +48,49 @@ def signUp():
 
 @app.route("/api/signin", methods=["POST"])
 def signin():
-    email = request.form["email"]
-    password = request.form["password"]
-    print(email, password)
+    connection = None
+    try:
+        data = request.json
+        username = data.get("username")
+        password = data.get("password")
 
-    connection = pymysql.connect(host="mysql-quincyj.alwaysdata.net",
-                                 user="quincyj", password="modcom2026", database="quincyj_naborly")
+        connection = pymysql.connect(
+            host="mysql-quincyj.alwaysdata.net",
+            user="quincyj",
+            password="modcom2026",
+            database="quincyj_naborly",
+            cursorclass=pymysql.cursors.DictCursor
+        )
+        cursor = connection.cursor()
 
-    cursor = connection.cursor(pymysql.cursors.DictCursor)
-
-    sql = "select user_id,username,email,phone from users where email=%s and password=%s"
-    data = (email, password)
-
-    cursor.execute(sql, data)
-
-    if cursor.rowcount == 0:
-        return jsonify({"message": "Invalid credentials"})
-    else:
+        # Step 1: Use SELECT * to avoid "Unknown Column" errors if we guessed the names wrong
+        sql = "SELECT * FROM users WHERE username=%s"
+        cursor.execute(sql, (username,))
         user = cursor.fetchone()
-        return jsonify({"message": "Login successful", "user": user})
+
+        if user and str(user['password']) == str(password):
+            # Step 2: Use .get() to prevent crashes if a column (like email) is missing
+            # Check if your DB uses 'id', 'user_id', or 'userID'
+            user_id = user.get('user_id') or user.get(
+                'id') or user.get('userID')
+
+            user_info = {
+                "id": user_id,
+                "username": user.get('username'),
+                # Returns empty string if email column is missing
+                "email": user.get('email', '')
+            }
+            return jsonify(user_info), 200
+        else:
+            return jsonify({"error": "Invalid username or password"}), 401
+
+    except Exception as e:
+        # This returns the ACTUAL database error to your frontend so you can see it
+        print(f"Login Error: {str(e)}")
+        return jsonify({"error": f"Database error: {str(e)}"}), 500
+    finally:
+        if connection:
+            connection.close()
 
 
 @app.route("/api/add_item", methods=["POST"])
@@ -73,60 +100,131 @@ def add_item():
     item_category = request.form["item_category"]
     item_cost = request.form["item_cost"]
     item_image = request.files["item_image"]
+    user_id = request.form.get("user_id")  # Get the user_id sent from React
 
-    print(item_name, item_description, item_category, item_cost, item_image)
-
-    # get image file name
     image_name = item_image.filename
-
-    # save image into the images folder
-
     file_path = os.path.join(app.config["UPLOAD_FOLDER"], image_name)
     item_image.save(file_path)
 
     connection = pymysql.connect(host="mysql-quincyj.alwaysdata.net",
                                  user="quincyj", password="modcom2026", database="quincyj_naborly")
     cursor = connection.cursor()
-    sql = "insert into product_details(item_name, item_description, item_category, item_cost, item_image) values(%s,%s,%s,%s,%s)"
-    data = (item_name, item_description, item_category, item_cost, image_name)
+
+    # Updated SQL to include user_id if your table supports it
+    sql = """INSERT INTO product_details 
+             (item_name, item_description, item_category, item_cost, item_image, user_id) 
+             VALUES (%s, %s, %s, %s, %s, %s)"""
+    data = (item_name, item_description, item_category,
+            item_cost, image_name, user_id)
+
     cursor.execute(sql, data)
     connection.commit()
+    connection.close()
 
-    return jsonify({"message": "product added succesfully"})
+    return jsonify({"message": "product added successfully"})
 
 
-# @app.route("/api/get_items")
-# def getitems():
-#     connection = pymysql.connect(host="mysql-quincyj.alwaysdata.net",
-#                                  user="quincyj", password="modcom2026", database="quincyj_naborly")
-#     cursor = connection.cursor(pymysql.cursors.DictCursor)
-#     sql = "select * from product_details"
-
-#     cursor.execute(sql)
-
-#     if cursor.rowcount == 0:
-#         return jsonify({'message': 'no products found'})
-#     else:
-#         products = cursor.fetchall()
-#         return jsonify(products)
-
-@app.route("/api/get_items") # Changed route to match your frontend fetch URL
+@app.route("/api/get_items")
 def getitems():
-    connection = pymysql.connect(host="mysql-quincyj.alwaysdata.net",
-                                 user="quincyj", password="modcom2026", database="quincyj_naborly")
-    cursor = connection.cursor(pymysql.cursors.DictCursor)
-    sql = "select * from product_details"
-    cursor.execute(sql)
+    connection = None
+    try:
+        connection = pymysql.connect(
+            host="mysql-quincyj.alwaysdata.net",
+            user="quincyj",
+            password="modcom2026",
+            database="quincyj_naborly",
+            cursorclass=pymysql.cursors.DictCursor
+        )
+        cursor = connection.cursor()
 
-    if cursor.rowcount == 0:
-        return jsonify([]) # Return empty list if none found
-    else:
+        # We wrap this in a sub-try to catch specific SQL errors
+        try:
+            # TRY THIS FIRST: Select only the core columns
+            cursor.execute(
+                "SELECT item_name, item_description, item_category, item_cost, item_image FROM product_details")
+        except:
+            # FALLBACK: If the above fails, the table might be empty or structured differently
+            cursor.execute("SELECT * FROM product_details")
+
         products = cursor.fetchall()
-        # Add the full image path to each product so React can show the picture
-        for p in products:
-            p['image_url'] = f"https://quincyj.alwaysdata.net/static/images/{p['item_image']}"
-        return jsonify(products)
 
+        for p in products:
+            # Construct the image URL
+            # Using .get() prevents crashing if 'item_image' is missing
+            img = p.get('item_image', '')
+            p['image_url'] = f"https://quincyj.alwaysdata.net/static/images/{img}" if img else "https://via.placeholder.com/200"
+
+        return jsonify(products)
+    except Exception as e:
+        # This will send the ACTUAL error string back to your browser screen
+        return jsonify({"error": str(e), "tip": "Check if user_id column exists in DB"}), 500
+    finally:
+        if connection:
+            connection.close()
+
+
+@app.route("/api/my_items/<int:user_id>", methods=["GET"])
+def get_user_items(user_id):
+    connection = None
+    try:
+        connection = pymysql.connect(
+            host="mysql-quincyj.alwaysdata.net",
+            user="quincyj",
+            password="modcom2026",
+            database="quincyj_naborly",
+            cursorclass=pymysql.cursors.DictCursor
+        )
+
+        with connection.cursor() as cursor:
+            # We use %s to prevent SQL Injection
+            sql = "SELECT * FROM product_details WHERE user_id = %s"
+            cursor.execute(sql, (user_id,))
+            user_items = cursor.fetchall()
+
+            for item in user_items:
+                if item.get('item_image'):
+                    item['image_url'] = f"https://quincyj.alwaysdata.net/static/images/{item['item_image']}"
+                else:
+                    item['image_url'] = "https://via.placeholder.com/200?text=No+Image"
+
+        return jsonify(user_items), 200
+    except Exception as e:
+        print(f"Error fetching user items: {e}")
+        return jsonify({"error": "Failed to fetch your items"}), 500
+    finally:
+        if connection:
+            connection.close()
+
+
+@app.route("/api/update_profile", methods=["POST"])
+def update_profile():
+    connection = None
+    try:
+        data = request.json
+        user_id = data.get("id")
+        new_username = data.get("username")
+        new_email = data.get("email")
+
+        connection = pymysql.connect(
+            host="mysql-quincyj.alwaysdata.net",
+            user="quincyj",
+            password="modcom2026",
+            database="quincyj_naborly",
+            cursorclass=pymysql.cursors.DictCursor
+        )
+        cursor = connection.cursor()
+
+        # Update the user information
+        sql = "UPDATE users SET username=%s, email=%s WHERE id=%s"
+        cursor.execute(sql, (new_username, new_email, user_id))
+        connection.commit()
+
+        return jsonify({"message": "Profile updated successfully!"}), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    finally:
+        if connection:
+            connection.close()
 
 # Mpesa Payment Route/Endpoint
 
